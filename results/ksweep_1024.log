@@ -1,0 +1,165 @@
+============================================================
+  GEMM Kernel Optimization Benchmark
+  Matrix: A[4096 x 1024] x B[1024 x 4096] = C[4096 x 4096]
+  Warmup: 2, Repeats: 10
+============================================================
+
+GPU: NVIDIA GB10
+Compute Capability: 12.1
+SMs: 48
+Memory: 128.5 GB
+L2 Cache: 24.0 MB
+Shared Memory per Block: 48 KB
+Shared Memory per SM: 100 KB
+Registers per SM: 65536
+Max Threads per Block: 1024
+
+------------------------------------------------------------
+  SMEM / occupancy 对照 (per-SM SMEM = 102400 B = 100 KB, opt-in 上限 99 KB)
+------------------------------------------------------------
+Kernel              Static(B)     Dyn(B)  Total(KB)   Regs   Blk/SM  Block
+B1a 2-stage             37888          0       37.0    115        2    256
+B1b 3-stage                 0      56832       55.5    106        1    256
+B1c mbarrier                0      56880       55.5    106        1    256
+B1d TMA                     0      49176       48.0    106        2    256
+B2a tile 128x64         16896          0       16.5     63        4    256
+B2a @1 blk/SM           16896      49152       64.5     63        1    256
+B5b clus 2x2                0      49200       48.0    106        2    256
+  Blk/SM 由 cudaOccupancyMaxActiveBlocksPerMultiprocessor 实测: TOTAL x Blk/SM <= 102400 B
+  -> 3 级缓冲(B1b/B1c)因 padding 撑到 55.5 KB, 每 SM 只塞得下 1 个 block;
+     B1d 的 TMA 不需要 padding, 恰好 48 KB, 仍然保住 2 个 block。
+
+Working set (A+B+C): 80.0 MB | L2 cache: 24.0 MB (ratio 3.33x)
+  [OK]   Working set exceeds L2 -> measurement is DRAM-bound (recommended).
+
+Computing CPU reference GEMM (fp16 input, fp32 accumulate; first 256 rows, 2.1 GFLOP)...
+Done.
+
+[V1] Naive GEMM (1 thread = 1 FMA, global memory only)...
+  Time: 19.027 ms, GFLOPS: 1805.8, Correct: YES
+
+[V2] Shared Memory Tiling...
+  Time: 13.856 ms, GFLOPS: 2479.8, Speedup: 1.37x, Correct: YES
+
+[V3] 1D Thread Tiling...
+  Time: 7.299 ms, GFLOPS: 4707.8, Speedup: 2.61x, Correct: YES
+
+[V4] 2D Thread Tiling...
+  Time: 2.824 ms, GFLOPS: 12165.9, Speedup: 6.74x, Correct: YES
+
+[V5] Coalescing Fix (B tile remap, scalar)...
+  Time: 2.675 ms, GFLOPS: 12844.9, Speedup: 7.11x, Correct: YES
+
+[V6] Vectorized Memory Access (half4 read / float4 store)...
+  Time: 2.550 ms, GFLOPS: 13474.0, Speedup: 7.46x, Correct: YES
+
+[V7] WMMA Tensor Core (FP16 input, FP32 accumulate)...
+  Time: 2.475 ms, GFLOPS: 13882.9, Speedup: 7.69x, Correct: YES
+
+[V8] WMMA Optimized (Smem 64x64 + cp.async Double Buffer)...
+  Time: 0.886 ms, GFLOPS: 38777.2, Speedup: 21.47x, Correct: YES
+
+[V9] Warp Specialization (Producer/Consumer warps)...
+  Time: 1.136 ms, GFLOPS: 30242.0, Speedup: 16.75x, Correct: YES
+
+[V10] Large Tile 128x64 + Warp Specialization (320 threads)...
+  Time: 0.869 ms, GFLOPS: 39552.9, Speedup: 21.90x, Correct: YES
+
+[V11] cuBLAS (cublasGemmEx, FP16->FP32)...
+  Time: 0.606 ms, GFLOPS: 56664.8, Speedup: 31.38x, Correct: YES
+
+[V12] CUTLASS (Tensor Core, threadblock 128x128x32)...
+  Time: 0.580 ms, GFLOPS: 59237.7, Speedup: 32.80x, Correct: YES
+
+[V13] Handwritten peak (128x128x32, warp spec, 2x4 frags, cp.async 16B)...
+  Time: 0.713 ms, GFLOPS: 48193.1, Speedup: 26.69x, Correct: YES
+
+[B1a] cp.async + 2-stage pipeline...
+  Time: 0.583 ms, GFLOPS: 58932.0, Speedup: 32.63x, Correct: YES
+
+[B1b] 3-stage pipeline (one less barrier)...
+  Time: 0.650 ms, GFLOPS: 52844.2, Speedup: 29.26x, Correct: YES
+
+[B1c] mbarrier event model (zero block bar)...
+  Time: 0.724 ms, GFLOPS: 47430.9, Speedup: 26.27x, Correct: YES
+
+[B1d] TMA + mbarrier + 3-stage (1 thread loads whole tile)...
+  Time: 0.899 ms, GFLOPS: 38204.7, Speedup: 21.16x, Correct: YES
+
+[V6-occ1] Vectorized, 1 block/SM...
+  Time: 4.853 ms, GFLOPS: 7079.8, Speedup: 3.92x, Correct: YES
+
+[B2a] Tile area and occupancy: 128x64 vs 128x128, 2 vs 1 block-SM...
+  Time: 0.802 ms, GFLOPS: 42840.0, Speedup: 23.72x, Correct: YES
+
+[B2a] Same kernel at 1 block/SM (occupancy drop)...
+  Time: 1.472 ms, GFLOPS: 23344.8, Speedup: 12.93x, Correct: YES
+
+[B3a] Persistent Kernel (Grid-Stride Loop)...
+  Time: 1.181 ms, GFLOPS: 29097.9, Speedup: 16.11x, Correct: YES
+
+[B3b] Split-K (K-dim parallel + reduction)...
+  Time: 17.153 ms, GFLOPS: 2003.1, Speedup: 1.11x, Correct: YES
+
+[B3c] Stream-K draft (static schedule)...
+  Time: 2.477 ms, GFLOPS: 13869.4, Speedup: 7.68x, Correct: YES
+
+[B3d] Stream-K (work units + atomicAdd reduce)...
+  Time: 1.321 ms, GFLOPS: 26004.9, Speedup: 14.40x, Correct: YES
+
+------------------------------------------------------------
+  B3 补充: 网格饿肚子的形状  512x512x8192  (16 个 tile vs 48 个 SM)
+------------------------------------------------------------
+Kernel               Optimization                     Time(ms)     GFLOPS     vs B1a  Correct
+B1a 2-stage          reference @ this shape              0.178    24096.5      1.00x      YES
+B3a persistent       48 CTAs + grid-stride               0.194    22166.4      0.92x      YES
+B3b split-K x4       K split 4-way + reduce              0.821     5231.2      0.22x      YES
+B3c stream-K draft   static schedule                     0.528     8141.8      0.34x      YES
+B3d stream-K         work units + atomic reduce          0.098    43633.9      1.81x      YES
+  -> tile 数只有 SM 数的 1/3 时, 静态划分的三种做法都会被拖住;
+     只有真正按 work unit 静态切分的 Stream-K 把 16 个 tile 摊平到 48 个 SM 上。
+
+[B4a] Fused epilogue: GEMM+Bias+ReLU in ONE kernel...
+  Time: 0.622 ms, GFLOPS: 55279.1, Speedup: 30.61x, Correct: YES
+
+[B4a] Unfused: same GEMM + separate Bias/ReLU kernel (end to end)...
+  Time: 1.164 ms, GFLOPS: 29529.2, Speedup: 16.35x, Correct: YES
+
+[B5] SKIPPED: 默认不跑（sm_121 写不出真形态）；设 GEMM_RUN_B5=1 可复跑。
+
+============================================================
+  Summary: GEMM Optimization Journey (4096x4096x1024)
+============================================================
+Kernel               Optimization                          Time(ms)     GFLOPS  Speedup  Correct
+------               ------------                          --------     ------  -------  -------
+V1 Naive             Baseline (no optimization)              19.027     1805.8     1.00x      YES
+V2 Smem Tiling       + Shared memory tiling                  13.856     2479.8     1.37x      YES
+V3 1D Tiling         + 1D thread tiling                       7.299     4707.8     2.61x      YES
+V4 2D Tiling         + 2D thread tiling                       2.824    12165.9     6.74x      YES
+V5 Coalescing        + B tile remap (scalar)                  2.675    12844.9     7.11x      YES
+V6 Vectorized        + Vectorized memory (half4)              2.550    13474.0     7.46x      YES
+V6 occ1              1 block/SM (no TLP across blocks)        4.853     7079.8     3.92x      YES
+V7 WMMA              + Tensor Core (WMMA)                     2.475    13882.9     7.69x      YES
+V8 WMMA Opt          + WMMA smem 64x64 tiling + cp.async double buf      0.886    38777.2    21.47x      YES
+V9 Warp Spec         + Warp specialization (prod/cons)        1.136    30242.0    16.75x      YES
+V10 Large+WS         + Large tile 128x64 + warp spec          0.869    39552.9    21.90x      YES
+V11 cuBLAS           cuBLAS library (FP16->FP32)              0.606    56664.8    31.38x      YES
+V12 CUTLASS          CUTLASS Tensor Core (FP16->FP32)         0.580    59237.7    32.80x      YES
+V13 Peak             handwritten peak: 128x128x32 + 2x4 frags      0.713    48193.1    26.69x      YES
+B1a cp.async 2-stage 2-level buffer + commit-group            0.583    58932.0    32.63x      YES
+B1b cp.async 3-stage 3-level buffer, 1 barrier per iter       0.650    52844.2    29.26x      YES
+B1c mbarrier         full+empty mbarrier, no block barrier      0.724    47430.9    26.27x      YES
+B1d TMA              TMA bulk load (cannot pad smem)          0.899    38204.7    21.16x      YES
+B2a tile 128x64      smaller tile, same GEMM engine           0.802    42840.0    23.72x      YES
+B2a 1 block/SM       same 128x64 kernel, 1 blk/SM             1.472    23344.8    12.93x      YES
+B3a persistent       persistent CTA + grid stride             1.181    29097.9    16.11x      YES
+B3b split-K          split-K + parallel reduction            17.153     2003.1     1.11x      YES
+B3c stream-K draft   static schedule (contrast case)          2.477    13869.4     7.68x      YES
+B3d stream-K         work units + atomic reduce               1.321    26004.9    14.40x      YES
+B4a fused            GEMM+Bias+ReLU in one kernel             0.622    55279.1    30.61x      YES
+B4a unfused          GEMM then a 2nd Bias/ReLU kernel         1.164    29529.2    16.35x      YES
+============================================================
+  Baseline (V1) GFLOPS: 1805.8
+  Best [V12 CUTLASS] GFLOPS: 59237.7
+  Overall Speedup: 32.80x
+============================================================

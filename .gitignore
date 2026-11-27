@@ -1,0 +1,15 @@
+# CMake build outputs
+build/
+
+# Editor / language server
+.clangd
+.vscode/
+.idea/
+*.swp
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS files
+.DS_Store
