@@ -139,7 +139,7 @@ fp16 GEMM kernel 优化教学项目，目标硬件 NVIDIA GB10（sm_121，Blackw
 **缘由**：最直白的实现——每个线程算 C 的一个元素，三重循环。建立基线：后面所有优化都拿 V1 当分母，所以这里故意不用任何技巧，让每个数字都能归因到单一改动。
 
 **核心**：
-```cpp
+```c
 int row = blockIdx.y * 16 + threadIdx.y;   // 线程直接映射到 C 的一个元素 ⭐
 int col = blockIdx.x * 16 + threadIdx.x;   // 没有 tile、没有复用、没有 smem ⭐
 float sum = 0;
@@ -161,7 +161,7 @@ C[row*N+col] = sum;
 **缘由**：V1 每次读 A/B 都走 global memory，同一个 A 元素被 N 个线程重复读。把 tile 放进 shared memory，让一个 block 内的线程协作加载一次、然后反复复用——用片上 SRAM 的容量换掉 L2/HBM 的带宽。
 
 **核心**：
-```cpp
+```c
 __shared__ float sA[BLOCK_M][BLOCK_K];   // 片上暂存, 一个 tile 全 block 共享 ⭐
 __shared__ float sB[BLOCK_K][BLOCK_N];
 
@@ -188,7 +188,7 @@ for (int bk = 0; bk < K; bk += BLOCK_K) {
 
 **核心**：每个线程负责 `TM` 个输出列，在 smem tile 内做微型 GEMM。
 
-```cpp
+```c
 float acc[TM] = {0};        // 累加器放寄存器, 不占 smem ⭐
 for (int k = 0; k < BLOCK_K; k++) {
     float a = sA[ty][k];    // 读一次 A 到寄存器 ⭐
@@ -210,7 +210,7 @@ for (int k = 0; k < BLOCK_K; k++) {
 **缘由**：V3 只沿一个方向展开，A 复用 `TM` 次但 B 仍然每个输出读一遍。2D tiling 让每线程同时负责一个 `TM×TN` 的输出块，用外积让 A 和 B 各读一次就产出整块结果——两个维度同时复用。
 
 **核心**：
-```cpp
+```c
 float acc[TM][TN] = {0};           // 4×4 = 16 个累加器全在寄存器 ⭐
 for (int k = 0; k < BLOCK_K; k++) {
     float a = sA[ty][k];  float b = sB[k][tx];  // A/B 各读一次 ⭐
@@ -234,7 +234,7 @@ for (int k = 0; k < BLOCK_K; k++) {
 
 **核心**：修正线程→元素的映射，让一个 warp 的 32 个线程读连续地址。
 
-```cpp
+```c
 // V4 (非合并): 线程按行号映射, warp 内地址跨步 N → 32 个独立事务
 float b = sB[k][tx];  // 地址步长不对, 一次 load 变成 32 次 ⭐
 
@@ -258,7 +258,7 @@ float b = sB[k][tx];  // smem 侧读
 **缘由**：V5 已经合并访问，但每条 load 指令仍只搬 4 字节。LSU 每周期能发射一条 128 位 load，只用 32 位等于浪费 75% 的发射槽。用 `half4`/`float4` 把 4 个元素打包成一次访问。
 
 **核心**：
-```cpp
+```c
 half4 a4 = *reinterpret_cast<const half4*>(&A[...]);   // 一条指令读 4 个 half = 8B ⭐
 float4 out4 = ...;
 *reinterpret_cast<float4*>(&C[...]) = out4;            // 一条指令写 4 个 float = 16B ⭐
@@ -278,7 +278,7 @@ float4 out4 = ...;
 **缘由**：V1-V6 再怎么优化访存，用的还是 CUDA Core 的标量 FMA，峰值算力远低于 Tensor Core。V7 换赛道——用 WMMA API 发射 `mma.sync`，让专用矩阵乘加单元干活。这是整条主线里第一次换硬件单元。
 
 **核心**：
-```cpp
+```c
 using namespace nvcuda;
 wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_frag;
@@ -303,7 +303,7 @@ wmma::store_matrix_sync(C + ..., c_frag, N, wmma::mem_row_major);
 **缘由**：V7 从 global memory 直接读到 fragment，每次都用计算等待访存。V8 引入三个改动叠加：smem tile 做缓冲、`cp.async` 异步搬运（global→smem 不经寄存器）、双缓冲让加载与计算流水线重叠。
 
 **核心**：
-```cpp
+```c
 __shared__ __half sA[2][BLOCK_M][TILE_K];  // 双缓冲: 两份 smem 轮流用 ⭐
 __shared__ __half sB[2][TILE_K][BLOCK_N];
 
@@ -328,7 +328,7 @@ __pipeline_wait_prior(1);  // 只等最老的那次搬运, 新的还在飞 ⭐
 
 **核心**：2 个 warp 生产（cp.async 加载 smem），8 个 warp 消费（WMMA 计算），用 `__syncthreads()` 协调。
 
-```cpp
+```c
 const int PRODUCER_WARPS = 2, CONSUMER_WARPS = 8;
 const int warp_id = threadIdx.x / 32;
 
@@ -363,7 +363,7 @@ if (warp_id < PRODUCER_WARPS) {
 **缘由**：V9 的流水线已经跑顺，但 64×64 的 tile 太小——启动时灌满流水（fill）和结束时排空（drain）的轮数占比过高，主循环太短。把 tile 放大到 128×64，主循环轮数翻倍，fill/drain 的占比减半。
 
 **核心**：
-```cpp
+```c
 const int BLOCK_M = 128, BLOCK_N = 64, BLOCK_K = 16;  // tile 面积翻倍 ⭐
 const int WARP_M = 2, WARP_N = 1;  // 每 warp 多算 fragment, 提高计算密度 ⭐
 
@@ -384,7 +384,7 @@ nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>
 **缘由**：写一个能打的 GEMM，得知道工业级基线在哪。cuBLAS 内部预编译了几百个针对不同形状调优的 kernel，运行时查表选最快的——这是手写 kernel 要对标的上限。代价是它只认列主序，行主序输入得用转置性质绕路。
 
 **核心**：
-```cpp
+```c
 // 行主序 C=A×B 等价于列主序 C^T = B^T × A^T ⭐
 cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
              N, M, K,            // M/N 交换: 用列主序表达行主序 ⭐
@@ -406,7 +406,7 @@ cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
 **缘由**：cuBLAS 是黑盒，看不到它为什么快。CUTLASS 把同样的优化做成 C++ 模板——tile 形状、warp 分配、MMA 指令、流水线级数全部是模板参数，编译期实例化成专属 kernel。用它对比"手写调参"和"模板生成"的差距。
 
 **核心**：
-```cpp
+```c
 using Gemm = cutlass::gemm::device::Gemm<
     half_t, RowMajor,        // A 的类型 + 布局
     half_t, RowMajor,        // B 的类型 + 布局
@@ -428,7 +428,7 @@ using Gemm = cutlass::gemm::device::Gemm<
 
 > **本机（GB10 / sm_121）限制**：CUTLASS 4.8 支持 3.x 框架（`arch::Sm120` + `KernelScheduleAuto`），但 `sm120_mma_builder` 的 TMA warp-specialized mainloop **只实现了 F8F6F4 MMA**——fp8（e4m3）走 3.x 编译通过，fp16→f32 编译报错 `SM120 TmaWarpSpecialized builder currently only supports F8F6F4 MMA`。所以本项目的 fp16 GEMM（V12）只能用 2.x `device::Gemm` + `Sm80` tag；下面的 3.x 示例在本机需要把 `ElementA/B` 换成 `float_e4m3_t` 才能编。
 
-```cpp
+```c
 // 1) 只指定架构、数据类型、MMA tile、cluster 形状；调度和 stages 交给 builder 自动推 ⭐
 //    本机 fp8 示例：fp16 在 sm_121 上不支持 3.x mainloop ⭐
 using ElementA = cutlass::float_e4m3_t;
@@ -529,7 +529,7 @@ Problem-1,CUTLASS,gemm,cutlass_tensorop_s1688f16gemm_256x128_32x3_nn_align8,pass
 **缘由**：V10 的 128×64 tile 还没把 Tensor Core 和寄存器/smem 吃满。V13 放大到 128×128×32，让每 warp 扛 2×4 个 fragment，把 smem 和寄存器同时推到上限——这是手工调参能到的终点。
 
 **核心**：
-```cpp
+```c
 const int BLOCK_M = 128, BLOCK_N = 128, BLOCK_K = 32;  // tile 再翻倍 ⭐
 const int WARP_M = 2, WARP_N = 4;  // 每 warp 8 个 fragment ⭐
 
@@ -555,7 +555,7 @@ nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>
 **缘由**：V8 双缓冲只有一轮余量——如果某次加载比计算慢，算完当前 tile 就得干等下一轮加载完。三级缓冲让加载领先计算两轮，即使偶尔一次加载慢了，还有中间那一轮顶上。
 
 **核心**：
-```cpp
+```c
 __shared__ __half sA[3][BLOCK_M][TILE_K];  // 三缓冲, 多一份 smem ⭐
 // 启动时预加载 2 轮, 之后每轮:
 __pipeline_wait_prior(2);              // 只等最旧的那次搬运, 新的 2 次还在飞 ⭐
@@ -576,7 +576,7 @@ mma_sync(...);                         // 算第 t 轮, 用计算盖住搬运延
 **缘由**：`cp.async` 搬一个 tile 要线程发几十条指令（逐行算地址、逐行发 load）。TMA（Tensor Memory Accelerator）把整个 tile 的维度、步长、边界编码进 host 端描述符，kernel 里一条指令就搬完——地址计算和边界处理由硬件做。
 
 **核心**：
-```cpp
+```c
 // host 端: 把 tile 形状编码进描述符, kernel 里不用再算地址 ⭐
 cuTensorMapEncodeTiled(&tmapA, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2,
                        A, dims, strides, box, elem, ...);
@@ -600,7 +600,7 @@ mbarrier.try_wait.parity(...)            // 精确等这块 smem 的数据到齐
 **缘由**：当 tile 数 < SM 数时（如 512×512 只有 16 个 tile vs 48 个 SM），GPU 饿肚子。把 K 也切开，多个 block 各算一段 K，最后规约。
 
 **核心**：
-```cpp
+```c
 dim3 grid(tiles_n, tiles_m, split_k);  // grid.z 多一维, 用 z 切 K ⭐
 int k_start = blockIdx.z * (K / split_k);
 int k_end   = k_start + K / split_k;   // 每个 block 只算这段 K ⭐
@@ -624,7 +624,7 @@ C_part[blockIdx.z * M * N + ...] = partial;  // 部分和写到独立缓冲 ⭐
 **缘由**：Split-K 的 `split_k` 是个要猜的全局参数——猜错就浪费。Stream-K 干脆不猜：把 `(tile, K-tile)` 当最小工作单元，总单元数按 block 数均分，每个 block 拿到的区间可以跨 tile 边界，长度不必整除。
 
 **核心**：
-```cpp
+```c
 long long units_per_block = total_units / gridDim.x;      // 均分, 不用猜 ⭐
 long long begin = blockIdx.x * units_per_block;
 long long end = min(begin + units_per_block, total_units);
@@ -652,7 +652,7 @@ while (begin < end) {
 **缘由**：B2b Stream-K 的三项代价（memset、atomicAdd、fill/drain）都源于软件在调度工作。Blackwell 的 CLC（Cluster Launch Control）提供硬件指令，让运行中的 block 直接取消队列里还没启动的 block、接管它的 tile——不需要软件计数器。
 
 **核心**：
-```cpp
+```c
 while (true) {                                    // 持久化 block, 不退出 ⭐
     compute_tile(A, B, C, ...);                   // 独占整个 tile, 直接 store ⭐
     clusterlaunchcontrol_try_cancel(&result, &bar);  // 硬件取消一个 pending block ⭐
@@ -683,7 +683,7 @@ while (true) {                                    // 持久化 block, 不退出 
 **缘由**：真实网络里 GEMM 后面几乎总跟着 bias + ReLU。分开写要三个 kernel、C 被反复读写；把后处理折叠进 GEMM 的 epilogue，累加结果还在寄存器里时就做完，只写回一次全局内存。
 
 **核心**：
-```cpp
+```c
 // 不融合: GEMM 写 C → bias kernel 读 C 写 C → ReLU kernel 读 C 写 C (5 次全局访存)
 // 融合: 累加器还在寄存器里就做完后处理 ⭐
 float v = alpha * dot(A, B) + beta * C[i] + bias[i];  // bias 从 global 读一次 ⭐
@@ -713,7 +713,7 @@ float4 out = ...;  *reinterpret_cast<float4*>(&C[i]) = out;  // 一次写 4 个�
 - **TMA 多播**：TMA 引擎从 L2 读一份数据，内部 fan-out 硬件同时写多个 block 的 SMEM，不经线程
 
 **核心**：
-```cpp
+```c
 // B4a: DSMEM 软件分发 — 加载方 TMA 读, 拉取方跨 block 拷
 if (load_shared_a) {
     // 本 block 负责从 global 加载 A tile 到自己的 smem ⭐
@@ -808,7 +808,7 @@ B5 不写显式 H2D 拷贝:
   - GB10 (sm_121) 支持；离散 GPU 一般不支持 pageable 直读（没有 ATS 或不支持 host 页表查询）
 
 **核心**（流程化，kernel 完全不变，只换数据的到达方式）：
-```cpp
+```c
 // B5a: cudaMallocManaged — vs V13 只把 cudaMalloc 换成 cudaMallocManaged
 __half *um_A, *um_B;
 cudaMallocManaged(&um_A, ba);   // CPU/GPU 一个虚拟指针, 驱动按需迁移页 ⭐
@@ -883,7 +883,7 @@ wgmma 砍掉中间环节：`smem → wgmma → Tensor Core`。A/B 用 **smem 描
 
 #### 关键代码示例
 
-```cpp
+```c
 // 1) A 的 TMA 描述符：INTERLEAVE_4 + elem={4,1} 让 TMA 搬数时做 4×4 交错
 uint32_t elem[2] = {4, 1};                    // 内层每 4 个 fp16 打包成 1 个"大元素" ⭐
 cuTensorMapEncodeTiled(&tmap_a, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2,
@@ -972,7 +972,7 @@ D = [d0; d1]   沿 M 切：CTA0 的 TMEM 存 d0 = D[0:128, :]，CTA1 存 d1 = D[
 
 #### 关键代码示例
 
-```cpp
+```c
 // 1) TMEM 分配/释放：warp 级 .sync.aligned，结果经 smem 广播
 asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;"
              :: "r"(addr), "r"(ncols));            // cta_group::2: pair 两个 CTA 各有 TMEM ⭐
